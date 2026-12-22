@@ -1,7 +1,7 @@
-// Backend runs on the fixed LAN address of the RTX 3090 host. The frontend
-// may be opened from any device (laptop, phone) on the network, so it always
-// talks to this absolute address rather than the page's own origin.
-const BASE = "http://192.168.3.225:8000";
+// The backend runs on the same host that serves this page, on port 8000. Use
+// the page's own hostname so it works from any device on the network and
+// survives the host's LAN address changing.
+const BASE = `http://${window.location.hostname}:8000`;
 
 async function post(path, body) {
   const res = await fetch(BASE + path, {

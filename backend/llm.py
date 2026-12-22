@@ -88,6 +88,10 @@ def _build_engine():
         # caps vLLM's startup memory-profiling run (which sizes for a dummy
         # max-image) to a single image — important on the 24 GB card.
         limit_mm_per_prompt={"image": 1},
+        # vLLM would pick FlashInfer here, which JIT-compiles with nvcc (not on
+        # this host, see top of file). Triton needs no compiler and supports
+        # Gemma-3's bidirectional attention over image tokens.
+        attention_backend="TRITON_ATTN",
     )
     # The tokenizer's chat template formats prompts correctly for whatever
     # model is configured ([INST] for Mistral, ChatML for Qwen, ...)
