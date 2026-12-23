@@ -1,13 +1,7 @@
 """vLLM AsyncLLMEngine wrapper.
 
-Host (2026-07): Threadripper rig with an RTX 3090 (24 GB VRAM). The 24 GB
-lets us run Gemma-3-27B (Google's, exceptionally strong at German) as a 4-bit
-AWQ quant — ~15 GB weights, leaving comfortable KV-cache headroom.
-max_model_len is capped well below the checkpoint's 128k context so the KV
-cache stays small and turn latency low.
-
-(History: the project began on an RTX 4080 *Laptop* GPU with only 12 GB, where
-just Mistral-7B AWQ fit. The model is pure configuration — see below.)
+Host: Threadripper rig, RTX 3090 (24 GB) for the model, RTX 5080 for the
+desktop. The model is pure configuration - see below.
 """
 
 import asyncio
@@ -19,20 +13,32 @@ import uuid
 # torch-native sampler needs no compilation. Must be set before the vLLM
 # EngineCore process spawns (it inherits our environment).
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+# Less fragmentation: the default model leaves only a few hundred MB free.
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
-# Overridable per-host without code changes, e.g. to try a different model:
-#   LOTTA_MODEL="Qwen/Qwen2.5-32B-Instruct-AWQ" LOTTA_MAX_LEN=8192 ./restart.sh
+# Overridable per-host without code changes, e.g. to go back to Gemma 3:
+#   LOTTA_MODEL="gaunernst/gemma-3-27b-it-int4-awq" ./restart.sh
 #
-# Gemma-3-27B is a *multimodal* checkpoint: vLLM also loads its vision tower,
-# and the model has a 256k-token vocab (large embedding + logits buffers).
-# That fixed overhead leaves less room for the KV cache than a plain text
-# model of the same weight size, so we run a high memory fraction and a
-# modest context cap (4096 is ample for a spoken back-and-forth with the
-# capped history in prompts.py). Symptom if these are too aggressive:
-# "available KV cache memory" ValueError at engine init — lower MAX_LEN.
-MODEL = os.environ.get("LOTTA_MODEL", "gaunernst/gemma-3-27b-it-int4-awq")
-MAX_MODEL_LEN = int(os.environ.get("LOTTA_MAX_LEN", "4096"))
-GPU_UTIL = float(os.environ.get("LOTTA_GPU_UTIL", "0.94"))
+# Gemma-4-31B (Google's own 4-bit QAT checkpoint) only just fits: ~19.8 GB of
+# the 3090's 24 GB is weights. vLLM's automatic sizing keeps a further 1 GB
+# safety margin that leaves too little for a conversation, so the KV cache is
+# set explicitly, for exactly one 2816-token request. That covers the prompt
+# (~1400 tokens), 10 history turns and a 500-token reply; main.py drops the
+# oldest turns if a conversation runs longer. The 3090 must run nothing else.
+DEFAULT_MODEL = "google/gemma-4-31B-it-qat-w4a16-ct"
+MODEL = os.environ.get("LOTTA_MODEL", DEFAULT_MODEL)
+_is_default = MODEL == DEFAULT_MODEL
+MAX_MODEL_LEN = int(os.environ.get("LOTTA_MAX_LEN", "2816" if _is_default else "4096"))
+KV_GIB = os.environ.get("LOTTA_KV_GIB", "2.45" if _is_default else "")
+# Only used when KV_GIB is empty. Unset: vLLM uses all free memory, less margin.
+GPU_UTIL = os.environ.get("LOTTA_GPU_UTIL")
+MAX_REPLY_TOKENS = 500
+# Upper bound for one photo plus chat-template tokens.
+IMAGE_TOKENS = 320
+
+# One photo per turn. Gemma 4 also accepts video, for which vLLM would reserve
+# memory at startup; Gemma 3 rejects the "video" key, so only send it for 4.
+MM_LIMITS = {"image": 1, "video": 0} if "gemma-4" in MODEL.lower() else {"image": 1}
 
 # Guided decoding (xgrammar) constrains generation to this schema — the
 # model *cannot* emit prose, markdown fences, or malformed JSON. The parse
@@ -81,16 +87,21 @@ def _build_engine():
 
     args = AsyncEngineArgs(
         model=MODEL,
-        gpu_memory_utilization=GPU_UTIL,
+        gpu_memory_utilization=float(GPU_UTIL) if GPU_UTIL else None,
+        kv_cache_memory_bytes=int(float(KV_GIB) * 2**30) if KV_GIB else None,
         max_model_len=MAX_MODEL_LEN,
-        # Gemma-3's vision tower is already loaded; allow one image per turn so
+        # Single-user app: few slots and small prefill chunks keep the working
+        # memory on top of weights + KV cache low.
+        max_num_seqs=2,
+        max_num_batched_tokens=1024,
+        # The vision tower is already loaded; allow one image per turn so
         # the /session/vision path can attach a photo. Bounding this to 1 also
         # caps vLLM's startup memory-profiling run (which sizes for a dummy
         # max-image) to a single image — important on the 24 GB card.
-        limit_mm_per_prompt={"image": 1},
+        limit_mm_per_prompt=MM_LIMITS,
         # vLLM would pick FlashInfer here, which JIT-compiles with nvcc (not on
         # this host, see top of file). Triton needs no compiler and supports
-        # Gemma-3's bidirectional attention over image tokens.
+        # Gemma's bidirectional attention over image tokens.
         attention_backend="TRITON_ATTN",
     )
     # The tokenizer's chat template formats prompts correctly for whatever
@@ -115,8 +126,14 @@ async def init_engine() -> None:
         print(f"[llm] engine load failed: {_load_error}", flush=True)
 
 
+def fits(content: str, image: bool = False) -> bool:
+    """Whether this prompt leaves room for a full reply in the context."""
+    used = len(_tokenizer(content).input_ids) + 32 + (IMAGE_TOKENS if image else 0)
+    return used + MAX_REPLY_TOKENS <= MAX_MODEL_LEN
+
+
 async def generate(
-    content: str, max_tokens: int = 500, structured: bool = True, image=None
+    content: str, max_tokens: int = MAX_REPLY_TOKENS, structured: bool = True, image=None
 ) -> str:
     from vllm import SamplingParams
     from vllm.sampling_params import StructuredOutputsParams
@@ -124,28 +141,26 @@ async def generate(
     if _engine is None:
         raise RuntimeError("engine not loaded")
 
+    # The model's own chat template formats the turn and places the image
+    # placeholder, so this works for whatever multimodal model is configured
+    # (vLLM expands the placeholder into image tokens). Thinking is off: it
+    # would add seconds of latency to a spoken reply.
+    message = content
     if image is not None:
-        # Multimodal turn. Build the Gemma-3 chat prompt manually (matching
-        # vLLM's own Gemma-3 example) with a single <start_of_image> sentinel:
-        # vLLM's registered Gemma3 processor expands that one token into
-        # boi + 256 soft image tokens + eoi from the PIL image below. We do NOT
-        # go through the tokenizer's chat template here — the AWQ repo's
-        # template is not guaranteed to render an image placeholder, and manual
-        # construction is decoupled from it.
-        prompt_text = (
-            "<bos><start_of_turn>user\n"
-            f"<start_of_image>{content}<end_of_turn>\n"
-            "<start_of_turn>model\n"
-        )
-        prompt = {"prompt": prompt_text, "multi_modal_data": {"image": image}}
-    else:
-        # Text path — unchanged. The tokenizer's chat template formats prompts
-        # correctly for whatever model is configured.
-        prompt = _tokenizer.apply_chat_template(
-            [{"role": "user", "content": content}],
-            tokenize=False,
-            add_generation_prompt=True,
-        )
+        message = [{"type": "image"}, {"type": "text", "text": content}]
+    text = _tokenizer.apply_chat_template(
+        [{"role": "user", "content": message}],
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    # The template already emits BOS and vLLM's tokenization adds another.
+    bos = _tokenizer.bos_token
+    if bos and _tokenizer("").input_ids[:1] == [_tokenizer.bos_token_id]:
+        text = text.removeprefix(bos)
+    prompt = {"prompt": text}
+    if image is not None:
+        prompt["multi_modal_data"] = {"image": image}
 
     params = SamplingParams(
         max_tokens=max_tokens,

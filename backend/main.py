@@ -17,6 +17,7 @@ import llm
 import state
 from parsing import parse_llm_response
 from prompts import (
+    MAX_HISTORY_TURNS,
     build_prompt,
     build_training_prompt,
     build_translation_prompt,
@@ -97,6 +98,17 @@ async def health():
     }
 
 
+def _fit(build, history: list, image: bool = False) -> str:
+    """Build the prompt, dropping the oldest turns until it fits the context."""
+    history = history[-MAX_HISTORY_TURNS:]
+    while history and not llm.fits(build(history), image=image):
+        history = history[1:]
+    prompt = build(history)
+    if not llm.fits(prompt, image=image):
+        raise HTTPException(status_code=413, detail="message too long")
+    return prompt
+
+
 @app.post("/session/start")
 async def session_start():
     # Just mint a new session — do NOT wipe existing ones. reset_all() here
@@ -128,11 +140,13 @@ async def session_respond(req: RespondRequest):
         prompt = build_translation_prompt(user_text, req.input_lang)
     elif req.mode == "training":
         # standalone drill turns: no topic, no conversation steering
-        prompt = build_training_prompt(session.history, user_text)
+        prompt = _fit(lambda h: build_training_prompt(h, user_text), session.history)
     else:
         if session.topic is None:
             session.topic = user_text  # first turn after greeting establishes the topic
-        prompt = build_prompt(session.history, session.topic, user_text)
+        prompt = _fit(
+            lambda h: build_prompt(h, session.topic, user_text), session.history
+        )
     raw = await llm.generate(prompt)
     result = parse_llm_response(raw, user_text)
 
@@ -158,7 +172,9 @@ async def session_vision(req: VisionRequest):
         raise HTTPException(status_code=422, detail="invalid image")
 
     user_text = req.user_text.strip()
-    prompt = build_vision_prompt(session.history, user_text)
+    prompt = _fit(
+        lambda h: build_vision_prompt(h, user_text), session.history, image=True
+    )
     raw = await llm.generate(prompt, image=pil)
     result = parse_llm_response(raw, user_text or "[Bild]")
 
